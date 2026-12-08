@@ -17,7 +17,6 @@ import {
   Eraser,
   Eye,
   ImagePlus,
-  Layers,
   Move,
   Pentagon,
   Redo2,
@@ -30,6 +29,7 @@ import {
 import { SAMPLE_ROOM_PRESETS, type SampleRoomPreset } from '../../../data/carpetCatalog';
 import {
   constrainConvexCorner,
+  isValidFloorPolygon,
   renderCarpetComposite,
   type CarpetRenderParams,
   type FloorQuad,
@@ -64,6 +64,12 @@ interface RoomCanvasStageProps {
   onPolygonPointsChange: (points: Point2D[]) => void;
   onPolygonApply: (points: Point2D[]) => void;
   onPolygonClear: () => void;
+  onPolygonEditStart: () => void;
+  canUndoBoundary: boolean;
+  canRedoBoundary: boolean;
+  onUndoBoundary: () => void;
+  onRedoBoundary: () => void;
+  onConfirmFloor: () => void;
   polygonMask: Uint8Array | null;
   autoFloorMask: Uint8Array | null;
   useAutoFloorMask: boolean;
@@ -87,6 +93,7 @@ interface RoomCanvasStageProps {
   uploadError: string | null;
   isLoadingRoom: boolean;
   isLoadingCarpet: boolean;
+  isDetectingFloor: boolean;
   detectionMessage: string | null;
   canvasRef: React.RefObject<HTMLCanvasElement | null>;
 }
@@ -111,6 +118,12 @@ export function RoomCanvasStage({
   onPolygonPointsChange,
   onPolygonApply,
   onPolygonClear,
+  onPolygonEditStart,
+  canUndoBoundary,
+  canRedoBoundary,
+  onUndoBoundary,
+  onRedoBoundary,
+  onConfirmFloor,
   polygonMask,
   autoFloorMask,
   useAutoFloorMask,
@@ -134,6 +147,7 @@ export function RoomCanvasStage({
   uploadError,
   isLoadingRoom,
   isLoadingCarpet,
+  isDetectingFloor,
   detectionMessage,
   canvasRef,
 }: RoomCanvasStageProps) {
@@ -144,11 +158,17 @@ export function RoomCanvasStage({
   const [isDragOver, setIsDragOver] = useState(false);
   const [activeCorner, setActiveCorner] = useState<number | null>(null);
   const [activePolyVertex, setActivePolyVertex] = useState<number | null>(null);
+  const [selectedPolyVertex, setSelectedPolyVertex] = useState<number | null>(null);
+  const [isAddingBoundaryPoint, setIsAddingBoundaryPoint] = useState(false);
   const [isDraggingCarpet, setIsDraggingCarpet] = useState(false);
   const [isBrushing, setIsBrushing] = useState(false);
   const [comparePosition, setComparePosition] = useState(50);
   const [isDraggingCompare, setIsDraggingCompare] = useState(false);
   const [pointerNormalized, setPointerNormalized] = useState<Point2D | null>(null);
+  const [zoom, setZoom] = useState(1);
+  const [panOffset, setPanOffset] = useState({ x: 0, y: 0 });
+  const [isPanMode, setIsPanMode] = useState(false);
+  const [isPanning, setIsPanning] = useState(false);
 
   const dragOriginRef = useRef<{
     pointer: Point2D;
@@ -156,6 +176,7 @@ export function RoomCanvasStage({
     offsetY: number;
   } | null>(null);
   const lastBrushPtRef = useRef<Point2D | null>(null);
+  const panOriginRef = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null);
 
   const isInteractiveDrag = activeCorner !== null || isDraggingCarpet || activePolyVertex !== null;
 
@@ -271,10 +292,25 @@ export function RoomCanvasStage({
   const handlePolyVertexPointerDown = (index: number, event: ReactPointerEvent<HTMLButtonElement>) => {
     event.stopPropagation();
     event.currentTarget.setPointerCapture(event.pointerId);
+    onPolygonEditStart();
+    setSelectedPolyVertex(index);
     setActivePolyVertex(index);
   };
 
   const handleStagePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (isDetectingFloor) return;
+    if (isPanMode && zoom > 1) {
+      event.currentTarget.setPointerCapture(event.pointerId);
+      setIsPanning(true);
+      panOriginRef.current = {
+        x: event.clientX,
+        y: event.clientY,
+        panX: panOffset.x,
+        panY: panOffset.y,
+      };
+      return;
+    }
+
     const pt = toNormalized(event.clientX, event.clientY);
     if (!pt) return;
 
@@ -292,7 +328,42 @@ export function RoomCanvasStage({
 
     if (stageMode === 'polygon') {
       if (!polygonActive) {
-        onPolygonPointsChange([...polygonPoints, pt]);
+        const next = [...polygonPoints, pt];
+        if (isValidFloorPolygon(next)) {
+          onPolygonEditStart();
+          onPolygonPointsChange(next);
+          onPolygonApply(next);
+        }
+      } else if (isAddingBoundaryPoint && polygonPoints.length >= 4) {
+        let nearestIndex = 0;
+        let nearestPoint = pt;
+        let nearestDistance = Infinity;
+        for (let i = 0; i < polygonPoints.length; i++) {
+          const a = polygonPoints[i];
+          const b = polygonPoints[(i + 1) % polygonPoints.length];
+          const dx = b.x - a.x;
+          const dy = b.y - a.y;
+          const lengthSquared = dx * dx + dy * dy;
+          const projection = lengthSquared === 0
+            ? 0
+            : Math.min(1, Math.max(0, ((pt.x - a.x) * dx + (pt.y - a.y) * dy) / lengthSquared));
+          const candidate = { x: a.x + projection * dx, y: a.y + projection * dy };
+          const distance = Math.hypot(candidate.x - pt.x, candidate.y - pt.y);
+          if (distance < nearestDistance) {
+            nearestIndex = i;
+            nearestPoint = candidate;
+            nearestDistance = distance;
+          }
+        }
+        const next = [...polygonPoints];
+        next.splice(nearestIndex + 1, 0, nearestPoint);
+        if (isValidFloorPolygon(next)) {
+          onPolygonEditStart();
+          onPolygonPointsChange(next);
+          onPolygonApply(next);
+          setSelectedPolyVertex(nearestIndex + 1);
+        }
+        setIsAddingBoundaryPoint(false);
       }
       return;
     }
@@ -319,6 +390,15 @@ export function RoomCanvasStage({
   };
 
   const handleStagePointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (isDetectingFloor) return;
+    if (isPanning && panOriginRef.current) {
+      setPanOffset({
+        x: panOriginRef.current.panX + event.clientX - panOriginRef.current.x,
+        y: panOriginRef.current.panY + event.clientY - panOriginRef.current.y,
+      });
+      return;
+    }
+
     const pt = toNormalized(event.clientX, event.clientY);
     if (!pt) return;
     setPointerNormalized(pt);
@@ -338,8 +418,8 @@ export function RoomCanvasStage({
     if (activePolyVertex !== null) {
       const next = [...polygonPoints];
       next[activePolyVertex] = pt;
-      onPolygonPointsChange(next);
-      if (polygonActive && next.length >= 3) {
+      if (isValidFloorPolygon(next)) {
+        onPolygonPointsChange(next);
         onPolygonApply(next);
       }
       return;
@@ -367,11 +447,25 @@ export function RoomCanvasStage({
     setIsDraggingCarpet(false);
     setIsBrushing(false);
     setIsDraggingCompare(false);
+    setIsPanning(false);
+    panOriginRef.current = null;
     dragOriginRef.current = null;
     lastBrushPtRef.current = null;
   };
 
   const handleCompareKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (stageMode === 'polygon' && (event.key === 'Delete' || event.key === 'Backspace')) {
+      if (selectedPolyVertex === null || polygonPoints.length <= 4) return;
+      event.preventDefault();
+      const next = polygonPoints.filter((_, index) => index !== selectedPolyVertex);
+      if (isValidFloorPolygon(next)) {
+        onPolygonEditStart();
+        onPolygonPointsChange(next);
+        onPolygonApply(next);
+        setSelectedPolyVertex(null);
+      }
+      return;
+    }
     if (stageMode !== 'compare') return;
     if (event.key === 'ArrowLeft') {
       event.preventDefault();
@@ -380,6 +474,18 @@ export function RoomCanvasStage({
       event.preventDefault();
       setComparePosition((p) => Math.min(100, p + 3));
     }
+  };
+
+  const handleCanvasWheel = (event: React.WheelEvent<HTMLDivElement>) => {
+    if (!event.ctrlKey && !event.metaKey) return;
+    event.preventDefault();
+    setZoom((current) => Math.min(3, Math.max(1, current + (event.deltaY < 0 ? 0.1 : -0.1))));
+  };
+
+  const resetCanvasView = () => {
+    setZoom(1);
+    setPanOffset({ x: 0, y: 0 });
+    setIsPanMode(false);
   };
 
   const quadPolygonPointsAttr = quad.map((p) => `${p.x * 100},${p.y * 100}`).join(' ');
@@ -546,7 +652,7 @@ export function RoomCanvasStage({
               aria-pressed={stageMode === 'polygon'}
             >
               <Pentagon size={14} />
-              <span>Custom Clip</span>
+              <span>Edit Floor Boundary</span>
             </button>
 
             <button
@@ -578,7 +684,7 @@ export function RoomCanvasStage({
             <div className="viz-context-hint viz-context-hint--actions">
               <span className="viz-selection-status">
                 <CheckCircle2 size={14} />
-                4/4 floor corners active · Drag corners to align with floor perspective
+                4 perspective corners · Drag to refine the floor plane
               </span>
               <div className="viz-context-hint__btns">
                 <button
@@ -609,9 +715,10 @@ export function RoomCanvasStage({
                 <button
                   type="button"
                   className="viz-mini-btn viz-mini-btn--primary"
-                  onClick={() => onStageModeChange('preview')}
+                  onClick={onConfirmFloor}
+                  disabled={isDetectingFloor}
                 >
-                  <CheckCircle2 size={13} /> Confirm Floor &amp; Preview
+                  <CheckCircle2 size={13} /> Confirm Floor
                 </button>
               </div>
             </div>
@@ -647,28 +754,78 @@ export function RoomCanvasStage({
             <div className="viz-context-hint viz-context-hint--actions">
               <span>
                 {polygonActive
-                  ? 'Drag custom clip vertices to carve around sofa edges or curved walls.'
-                  : `Click inside the floor to plot custom clip points (${polygonPoints.length} placed, min 3).`}
+                  ? `${polygonPoints.length} boundary points · Drag points to correct the selected floor region.`
+                  : `Click the floor boundary to place points (${polygonPoints.length} placed, minimum 4).`}
               </span>
               <div className="viz-context-hint__btns">
-                {!polygonActive && polygonPoints.length >= 3 && (
-                  <button
-                    type="button"
-                    className="viz-mini-btn viz-mini-btn--primary"
-                    onClick={() => onPolygonApply(polygonPoints)}
-                  >
-                    <Layers size={13} /> Apply Clip
-                  </button>
-                )}
-                {polygonPoints.length > 0 && (
+                <button
+                  type="button"
+                  className={`viz-mini-btn${isAddingBoundaryPoint ? ' is-active' : ''}`}
+                  onClick={() => setIsAddingBoundaryPoint((active) => !active)}
+                  disabled={isDetectingFloor}
+                  title="Click an edge on the image to insert a boundary point"
+                >
+                  <Pentagon size={13} /> {isAddingBoundaryPoint ? 'Click boundary…' : 'Add Point'}
+                </button>
+                <button
+                  type="button"
+                  className="viz-mini-btn"
+                  onClick={() => {
+                    if (selectedPolyVertex === null || polygonPoints.length <= 4) return;
+                    const next = polygonPoints.filter((_, index) => index !== selectedPolyVertex);
+                    if (!isValidFloorPolygon(next)) return;
+                    onPolygonEditStart();
+                    onPolygonPointsChange(next);
+                    onPolygonApply(next);
+                    setSelectedPolyVertex(null);
+                  }}
+                  disabled={isDetectingFloor || selectedPolyVertex === null || polygonPoints.length <= 4}
+                  title="Remove the selected point (minimum 4 points)"
+                >
+                  <Trash2 size={13} /> Remove Point
+                </button>
+                <button type="button" className="viz-mini-btn" onClick={onUndoBoundary} disabled={isDetectingFloor || !canUndoBoundary}>
+                  <Undo2 size={13} /> Undo
+                </button>
+                <button type="button" className="viz-mini-btn" onClick={onRedoBoundary} disabled={isDetectingFloor || !canRedoBoundary}>
+                  <Redo2 size={13} /> Redo
+                </button>
+                <button type="button" className="viz-mini-btn" onClick={onPolygonClear} disabled={isDetectingFloor}>
+                  <RotateCcw size={13} /> Reset
+                </button>
+                <button
+                  type="button"
+                  className="viz-mini-btn viz-mini-btn--primary"
+                  onClick={onConfirmFloor}
+                  disabled={isDetectingFloor || !isValidFloorPolygon(polygonPoints)}
+                >
+                  <CheckCircle2 size={13} /> Confirm Floor
+                </button>
+                <span className="viz-zoom-tools" aria-label="Floor editor zoom controls">
                   <button
                     type="button"
                     className="viz-mini-btn"
-                    onClick={onPolygonClear}
-                  >
-                    <RotateCcw size={13} /> Clear Clip
-                  </button>
-                )}
+                    onClick={() => setZoom((current) => Math.max(1, current - 0.2))}
+                    disabled={zoom <= 1}
+                    aria-label="Zoom out"
+                  >−</button>
+                  <span>{Math.round(zoom * 100)}%</span>
+                  <button
+                    type="button"
+                    className="viz-mini-btn"
+                    onClick={() => setZoom((current) => Math.min(3, current + 0.2))}
+                    disabled={zoom >= 3}
+                    aria-label="Zoom in"
+                  >+</button>
+                  <button type="button" className="viz-mini-btn" onClick={resetCanvasView}>Fit</button>
+                  <button
+                    type="button"
+                    className={`viz-mini-btn${isPanMode ? ' is-active' : ''}`}
+                    onClick={() => setIsPanMode((active) => !active)}
+                    disabled={zoom <= 1}
+                    aria-pressed={isPanMode}
+                  ><Move size={13} /> Pan</button>
+                </span>
               </div>
             </div>
           )}
@@ -736,6 +893,7 @@ export function RoomCanvasStage({
               onPointerMove={handleStagePointerMove}
               onPointerUp={endPointerInteractions}
               onPointerCancel={endPointerInteractions}
+              onWheel={handleCanvasWheel}
               onKeyDown={handleCompareKeyDown}
               role={stageMode === 'compare' ? 'slider' : undefined}
               tabIndex={stageMode === 'compare' ? 0 : undefined}
@@ -748,6 +906,12 @@ export function RoomCanvasStage({
               aria-valuemax={stageMode === 'compare' ? 100 : undefined}
               aria-valuenow={stageMode === 'compare' ? Math.round(comparePosition) : undefined}
             >
+              <div
+                className="viz-canvas-content"
+                style={{
+                  transform: `translate(${panOffset.x}px, ${panOffset.y}px) scale(${zoom})`,
+                }}
+              >
               <canvas ref={canvasRef} className="viz-canvas" />
 
               {/* Before/After Original Room Overlay */}
@@ -812,7 +976,7 @@ export function RoomCanvasStage({
                     <button
                       key={idx}
                       type="button"
-                      className={`viz-corner-handle viz-corner-handle--poly${activePolyVertex === idx ? ' is-dragging' : ''}`}
+                      className={`viz-corner-handle viz-corner-handle--poly${activePolyVertex === idx ? ' is-dragging' : ''}${selectedPolyVertex === idx ? ' is-selected' : ''}`}
                       style={{ left: `${pt.x * 100}%`, top: `${pt.y * 100}%` }}
                       onPointerDown={(e) => handlePolyVertexPointerDown(idx, e)}
                       aria-label={`Floor boundary point ${idx + 1}`}
@@ -843,6 +1007,7 @@ export function RoomCanvasStage({
                   Applying carpet texture…
                 </div>
               )}
+              </div>
             </div>
           </div>
         </div>

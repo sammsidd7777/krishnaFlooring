@@ -8,6 +8,7 @@ interface VisualizerControlsProps {
   onResetAll: () => void;
   onAutoDetectFloor: () => void;
   hasRoom: boolean;
+  isDetectingFloor: boolean;
   hasAutoMask: boolean;
   useAutoMask: boolean;
   onToggleAutoMask: (enabled: boolean) => void;
@@ -21,6 +22,7 @@ export function VisualizerControls({
   onResetAll,
   onAutoDetectFloor,
   hasRoom,
+  isDetectingFloor,
   hasAutoMask,
   useAutoMask,
   onToggleAutoMask,
@@ -86,11 +88,11 @@ export function VisualizerControls({
             type="button"
             className="viz-chip-btn"
             onClick={onAutoDetectFloor}
-            disabled={!hasRoom}
-            title="Estimate floor area automatically using color and edge continuity"
+            disabled={!hasRoom || isDetectingFloor}
+            title="Segment the floor on this device; assisted detection and manual editing remain available offline"
           >
             <Scan size={14} />
-            Auto-Detect Floor
+            {isDetectingFloor ? 'Detecting floor…' : 'Auto Detect Floor'}
           </button>
 
           {hasAutoMask && (

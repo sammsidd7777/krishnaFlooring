@@ -11,11 +11,13 @@ import {
 import {
   defaultFloorQuad,
   detectFloorRegion,
+  isValidFloorPolygon,
   loadCarpetTexture,
   loadOptimizedRoomFromFile,
   loadOptimizedRoomFromUrl,
   paintBrushStroke,
   rasterizePolygonMask,
+  segmentFloorRegion,
   type CarpetRenderParams,
   type FloorQuad,
   type Point2D,
@@ -44,6 +46,8 @@ const INITIAL_RENDER_PARAMS: CarpetRenderParams = {
   contrast: 0,
   quality: 'high',
 };
+
+type FloorDetectionKind = 'semantic' | 'uncertain' | 'assisted' | 'sample';
 
 function cloneQuad(q: FloorQuad): FloorQuad {
   return q.map((p) => ({ x: p.x, y: p.y })) as FloorQuad;
@@ -76,10 +80,21 @@ export function VisualizerPage() {
   const [polygonPoints, setPolygonPoints] = useState<Point2D[]>([]);
   const [polygonActive, setPolygonActive] = useState(false);
   const [polygonMask, setPolygonMask] = useState<Uint8Array | null>(null);
+  const [defaultBoundaryPoints, setDefaultBoundaryPoints] = useState<Point2D[]>(
+    () => defaultFloorQuad(),
+  );
+  const boundaryHistoryRef = useRef<Point2D[][]>([]);
+  const boundaryFutureRef = useRef<Point2D[][]>([]);
+  const [canUndoBoundary, setCanUndoBoundary] = useState(false);
+  const [canRedoBoundary, setCanRedoBoundary] = useState(false);
 
   const [autoFloorMask, setAutoFloorMask] = useState<Uint8Array | null>(null);
   const [useAutoFloorMask, setUseAutoFloorMask] = useState(false);
   const [detectionMessage, setDetectionMessage] = useState<string | null>(null);
+  const [isDetectingFloor, setIsDetectingFloor] = useState(false);
+  const [floorDetectionKind, setFloorDetectionKind] = useState<FloorDetectionKind>('assisted');
+  const [hasUserAdjustedBoundary, setHasUserAdjustedBoundary] = useState(false);
+  const detectionRequestRef = useRef(0);
 
   const [brushMask, setBrushMask] = useState<Uint8Array | null>(null);
   const [brushAction, setBrushAction] = useState<BrushAction>('keep-furniture');
@@ -119,6 +134,48 @@ export function VisualizerPage() {
     [syncQuadHistoryFlags],
   );
 
+  const syncBoundaryHistoryFlags = useCallback(() => {
+    setCanUndoBoundary(boundaryHistoryRef.current.length > 0);
+    setCanRedoBoundary(boundaryFutureRef.current.length > 0);
+  }, []);
+
+  const pushBoundarySnapshot = useCallback((points: Point2D[]) => {
+    boundaryHistoryRef.current = [
+      ...boundaryHistoryRef.current.slice(-24),
+      points.map((point) => ({ ...point })),
+    ];
+    boundaryFutureRef.current = [];
+    syncBoundaryHistoryFlags();
+  }, [syncBoundaryHistoryFlags]);
+
+  const applyBoundaryPoints = useCallback((points: Point2D[]) => {
+    if (!room || !isValidFloorPolygon(points)) return;
+    setPolygonPoints(points);
+    setPolygonMask(rasterizePolygonMask(points, room.width, room.height));
+    setPolygonActive(true);
+    setUseAutoFloorMask(false);
+  }, [room]);
+
+  const handleUndoBoundary = () => {
+    const history = boundaryHistoryRef.current;
+    if (history.length === 0) return;
+    const previous = history[history.length - 1];
+    boundaryHistoryRef.current = history.slice(0, -1);
+    boundaryFutureRef.current = [...boundaryFutureRef.current, polygonPoints.map((point) => ({ ...point }))];
+    applyBoundaryPoints(previous);
+    syncBoundaryHistoryFlags();
+  };
+
+  const handleRedoBoundary = () => {
+    const future = boundaryFutureRef.current;
+    if (future.length === 0) return;
+    const next = future[future.length - 1];
+    boundaryFutureRef.current = future.slice(0, -1);
+    boundaryHistoryRef.current = [...boundaryHistoryRef.current, polygonPoints.map((point) => ({ ...point }))];
+    applyBoundaryPoints(next);
+    syncBoundaryHistoryFlags();
+  };
+
   const handleUndoQuad = () => {
     const history = quadHistoryRef.current;
     if (history.length === 0) return;
@@ -126,6 +183,8 @@ export function VisualizerPage() {
     quadHistoryRef.current = history.slice(0, -1);
     quadFutureRef.current = [...quadFutureRef.current, cloneQuad(quad)];
     setQuad(prev);
+    setPolygonPoints(prev.map((point) => ({ ...point })));
+    if (room) setPolygonMask(rasterizePolygonMask(prev, room.width, room.height));
     syncQuadHistoryFlags();
   };
 
@@ -136,7 +195,20 @@ export function VisualizerPage() {
     quadFutureRef.current = future.slice(0, -1);
     quadHistoryRef.current = [...quadHistoryRef.current, cloneQuad(quad)];
     setQuad(next);
+    setPolygonPoints(next.map((point) => ({ ...point })));
+    if (room) setPolygonMask(rasterizePolygonMask(next, room.width, room.height));
     syncQuadHistoryFlags();
+  };
+
+  const handleQuadChange = (next: FloorQuad) => {
+    setQuad(next);
+    const boundary = next.map((point) => ({ ...point }));
+    setPolygonPoints(boundary);
+    if (room) setPolygonMask(rasterizePolygonMask(boundary, room.width, room.height));
+    setPolygonActive(true);
+    setUseAutoFloorMask(false);
+    setHasUserAdjustedBoundary(true);
+    setDetectionMessage('User-adjusted four-corner floor selection. Review the boundary before confirming.');
   };
 
   // Load, rectify pure carpet swatch, and cache texture
@@ -170,44 +242,104 @@ export function VisualizerPage() {
     };
   }, [activeTextureUrl]);
 
+  const performFloorDetection = useCallback(async (
+    target: RoomImageBuffer,
+    isInitial = false,
+    baseQuad: FloorQuad = defaultFloorQuad(),
+  ) => {
+    const requestId = ++detectionRequestRef.current;
+    setIsDetectingFloor(true);
+    setDetectionMessage('Detecting floor… Loading the on-device segmentation model. Your photo stays on this device.');
+
+    let semanticDetection = null;
+    try {
+      semanticDetection = await segmentFloorRegion(target);
+    } catch {
+      // The public model may be unavailable or unsupported; use the clearly labeled local assist.
+    }
+    if (requestId !== detectionRequestRef.current) return;
+
+    const detection = semanticDetection ?? detectFloorRegion(target);
+    const semantic = detection.source === 'semantic';
+    const reliableSemanticBoundary =
+      semantic && detection.confidence !== 'low' && isValidFloorPolygon(detection.boundaryPoints);
+    const detectedQuad = reliableSemanticBoundary
+      ? detection.suggestedQuad
+      : baseQuad;
+    const suggestedBoundary = reliableSemanticBoundary
+      ? detection.boundaryPoints
+      : baseQuad.map((point) => ({ ...point }));
+    const boundary = isValidFloorPolygon(suggestedBoundary)
+      ? suggestedBoundary
+      : baseQuad.map((point) => ({ ...point }));
+    setFloorDetectionKind(
+      semantic ? (reliableSemanticBoundary ? 'semantic' : 'uncertain') : 'assisted',
+    );
+    setHasUserAdjustedBoundary(false);
+
+    if (!isInitial) {
+      pushQuadSnapshot(quad);
+      pushBoundarySnapshot(polygonPoints);
+    }
+    setQuad(detectedQuad);
+    setDefaultPresetQuad(detectedQuad);
+    setDefaultBoundaryPoints(boundary.map((point) => ({ ...point })));
+    setPolygonPoints(boundary);
+    setPolygonActive(true);
+    setPolygonMask(rasterizePolygonMask(boundary, target.width, target.height));
+    setAutoFloorMask(detection.mask);
+    setUseAutoFloorMask(reliableSemanticBoundary);
+    setStageMode(reliableSemanticBoundary ? 'polygon' : 'corners');
+
+    if (reliableSemanticBoundary) {
+      setDetectionMessage(
+        `Floor detected — review boundaries. On-device ADE20K segmentation found about ${Math.round(detection.coverageRatio * 100)}% floor coverage; edit points for furniture or missed edges.`,
+      );
+    } else {
+      setDetectionMessage(
+        `Manual correction required. ${semantic ? 'The semantic floor result was uncertain. ' : 'On-device semantic segmentation was unavailable or inconclusive; '}` +
+          `Showing an assisted color/edge estimate (${Math.round(detection.coverageRatio * 100)}% estimated coverage), not an AI result. Adjust the boundary before confirming.`,
+      );
+    }
+    setIsDetectingFloor(false);
+  }, [polygonPoints, pushBoundarySnapshot, pushQuadSnapshot, quad]);
+
   const initializeRoomSession = useCallback(
     (loaded: RoomImageBuffer, name: string, isSample: boolean, fallbackQuad?: FloorQuad) => {
       const baseQuad = fallbackQuad ?? defaultFloorQuad();
+      detectionRequestRef.current++;
       setRoom(loaded);
       setRoomMeta({ name, isSample });
       setDefaultPresetQuad(baseQuad);
+      setQuad(baseQuad);
+      setDefaultBoundaryPoints(baseQuad.map((point) => ({ ...point })));
       quadHistoryRef.current = [];
       quadFutureRef.current = [];
+      boundaryHistoryRef.current = [];
+      boundaryFutureRef.current = [];
       syncQuadHistoryFlags();
-      setPolygonPoints([]);
-      setPolygonActive(false);
-      setPolygonMask(null);
+      syncBoundaryHistoryFlags();
+      setPolygonPoints(baseQuad.map((point) => ({ ...point })));
+      setPolygonActive(true);
+      setPolygonMask(rasterizePolygonMask(baseQuad, loaded.width, loaded.height));
       setBrushMask(null);
       brushHistoryRef.current = [];
       setCanUndoBrush(false);
-      setStageMode('corners');
+      setStageMode(isSample ? 'corners' : 'polygon');
+      setAutoFloorMask(null);
+      setUseAutoFloorMask(false);
       setUploadError(null);
 
-      const detection = detectFloorRegion(loaded);
-      if (detection.confidence === 'good' || (!isSample && detection.confidence === 'moderate')) {
-        setAutoFloorMask(detection.mask);
-        setUseAutoFloorMask(true);
-        setQuad(isSample && fallbackQuad ? fallbackQuad : detection.suggestedQuad);
-        setDetectionMessage(
-          `Color & edge floor scan matched ~${Math.round(detection.coverageRatio * 100)}% of the frame. Adjust any of the 4 corners or confirm floor selection.`,
-        );
+      if (isSample) {
+        setFloorDetectionKind('sample');
+        setHasUserAdjustedBoundary(false);
+        setDetectionMessage('Curated sample-room perspective loaded. Review the floor boundary before confirming.');
+        setIsDetectingFloor(false);
       } else {
-        setAutoFloorMask(detection.mask);
-        setUseAutoFloorMask(false);
-        setQuad(baseQuad);
-        setDetectionMessage(
-          isSample
-            ? 'Sample perspective aligned. Adjust corners or click Confirm Floor & Preview.'
-            : 'Floor boundary has mixed lighting or textures — drag the 4 corners or use Tap Floor to detect.',
-        );
+        void performFloorDetection(loaded, true, baseQuad);
       }
     },
-    [syncQuadHistoryFlags],
+    [performFloorDetection, syncBoundaryHistoryFlags, syncQuadHistoryFlags],
   );
 
   const handleUploadFile = async (file: File) => {
@@ -239,6 +371,8 @@ export function VisualizerPage() {
   };
 
   const handleRemoveRoom = () => {
+    detectionRequestRef.current++;
+    setIsDetectingFloor(false);
     setRoom(null);
     setRoomMeta(null);
     quadHistoryRef.current = [];
@@ -249,6 +383,9 @@ export function VisualizerPage() {
     setPolygonPoints([]);
     setPolygonActive(false);
     setPolygonMask(null);
+    boundaryHistoryRef.current = [];
+    boundaryFutureRef.current = [];
+    syncBoundaryHistoryFlags();
     setBrushMask(null);
     brushHistoryRef.current = [];
     setCanUndoBrush(false);
@@ -257,30 +394,19 @@ export function VisualizerPage() {
   };
 
   const handleAutoDetectFloor = () => {
-    if (!room) return;
-    const detection = detectFloorRegion(room);
-    setAutoFloorMask(detection.mask);
-
-    if (detection.confidence === 'low') {
-      setUseAutoFloorMask(false);
-      setDetectionMessage(
-        'Automatic scan could not cleanly separate the floor. Switch to "Tap Floor to Detect" and click directly on your floor, or adjust the 4 corners.',
-      );
-      return;
-    }
-
-    pushQuadSnapshot(quad);
-    setUseAutoFloorMask(true);
-    setQuad(detection.suggestedQuad);
-    setDetectionMessage(
-      `Detected floor region (~${Math.round(detection.coverageRatio * 100)}% area, ${detection.confidence} match). Drag corners or toggle occlusion mask to fine-tune.`,
-    );
+    if (!room || isDetectingFloor) return;
+    void performFloorDetection(room);
   };
 
   const handleTapFloorDetect = (point: Point2D) => {
     if (!room) return;
     const detection = detectFloorRegion(room, point);
     setAutoFloorMask(detection.mask);
+    const boundary = isValidFloorPolygon(detection.boundaryPoints)
+      ? detection.boundaryPoints
+      : detection.suggestedQuad;
+    setFloorDetectionKind(detection.confidence === 'low' ? 'uncertain' : 'assisted');
+    setHasUserAdjustedBoundary(false);
     if (detection.confidence === 'low') {
       setUseAutoFloorMask(false);
       setDetectionMessage(
@@ -288,25 +414,53 @@ export function VisualizerPage() {
       );
     } else {
       pushQuadSnapshot(quad);
-      setUseAutoFloorMask(true);
+      pushBoundarySnapshot(polygonPoints);
+      setUseAutoFloorMask(false);
       setQuad(detection.suggestedQuad);
+      setPolygonPoints(boundary);
+      setPolygonActive(true);
+      setPolygonMask(rasterizePolygonMask(boundary, room.width, room.height));
+      setStageMode('polygon');
       setDetectionMessage(
-        `Floor sampled (~${Math.round(detection.coverageRatio * 100)}% area). Edit corners or click Confirm Floor & Preview.`,
+        `Assisted floor sample (~${Math.round(detection.coverageRatio * 100)}% area; not semantic AI). Review and adjust the boundary before confirming.`,
       );
     }
   };
 
   const handlePolygonApply = (points: Point2D[]) => {
-    if (!room || points.length < 3) return;
+    if (!room || !isValidFloorPolygon(points)) return;
     const mask = rasterizePolygonMask(points, room.width, room.height);
     setPolygonMask(mask);
     setPolygonActive(true);
+    setUseAutoFloorMask(false);
+    setHasUserAdjustedBoundary(true);
+    setDetectionMessage(
+      `User-adjusted floor boundary (${floorDetectionKind === 'semantic' ? 'started from on-device segmentation' : floorDetectionKind === 'sample' ? 'sample-room preset' : 'assisted/manual estimate'}).`,
+    );
   };
 
   const handlePolygonClear = () => {
-    setPolygonPoints([]);
-    setPolygonActive(false);
-    setPolygonMask(null);
+    if (!room || !isValidFloorPolygon(defaultBoundaryPoints)) return;
+    pushBoundarySnapshot(polygonPoints);
+    applyBoundaryPoints(defaultBoundaryPoints);
+    setQuad(cloneQuad(defaultPresetQuad));
+    setHasUserAdjustedBoundary(false);
+    setDetectionMessage('Floor boundary reset to the original detected/manual selection.');
+  };
+
+  const handleConfirmFloor = () => {
+    if (isDetectingFloor) return;
+    setStageMode('preview');
+    const source = floorDetectionKind === 'semantic'
+      ? 'on-device semantic detection'
+      : floorDetectionKind === 'sample'
+        ? 'curated sample-room perspective'
+        : floorDetectionKind === 'uncertain'
+          ? 'uncertain detection with your manual review'
+          : 'an assisted/manual estimate, not an AI result';
+    setDetectionMessage(
+      `Floor selection confirmed — ${hasUserAdjustedBoundary ? 'user-adjusted boundary based on ' : 'reviewed '}${source}. Choose a carpet to preview it on the selected floor.`,
+    );
   };
 
   const handleBrushStart = () => {
@@ -356,11 +510,12 @@ export function VisualizerPage() {
 
   const handleResetSelection = () => {
     pushQuadSnapshot(quad);
+    pushBoundarySnapshot(polygonPoints);
     setQuad(cloneQuad(defaultPresetQuad));
-    setPolygonPoints([]);
-    setPolygonActive(false);
-    setPolygonMask(null);
+    applyBoundaryPoints(defaultBoundaryPoints);
     setUseAutoFloorMask(false);
+    setHasUserAdjustedBoundary(false);
+    setDetectionMessage('Floor selection reset to its original detected/manual boundary.');
   };
 
   const handleResetPreview = () => {
@@ -370,14 +525,19 @@ export function VisualizerPage() {
       ...INITIAL_RENDER_PARAMS,
       fitMode: selectedCarpet.defaultFitMode,
     });
-    setPolygonPoints([]);
-    setPolygonActive(false);
-    setPolygonMask(null);
+    setPolygonPoints(defaultBoundaryPoints.map((point) => ({ ...point })));
+    setPolygonActive(true);
+    if (room && isValidFloorPolygon(defaultBoundaryPoints)) {
+      setPolygonMask(rasterizePolygonMask(defaultBoundaryPoints, room.width, room.height));
+    } else {
+      setPolygonMask(null);
+    }
     setBrushMask(null);
     brushHistoryRef.current = [];
     setCanUndoBrush(false);
     setUseAutoFloorMask(false);
-    setDetectionMessage(null);
+    setHasUserAdjustedBoundary(false);
+    setDetectionMessage('Floor boundary reset. Review the selection before confirming.');
     setStageMode('corners');
   };
 
@@ -420,14 +580,14 @@ export function VisualizerPage() {
         </div>
       </section>
 
-      <section className="viz-ai-disclosure" aria-label="AI visualization availability">
+      <section className="viz-ai-disclosure" aria-label="Image generation availability">
         <div className="viz-ai-disclosure__inner">
           <div>
-            <p className="eyebrow">AI image editing is not configured</p>
+            <p className="eyebrow">AI image generation is not configured</p>
             <p>
-              AI-generated visualization requires a server-side AI integration, which is not
-              configured. This page instead offers a local, manually adjusted preview—not an
-              AI-generated result—and keeps your room photo on your device.
+              This studio creates a local carpet preview rather than an AI-generated room image.
+              Floor segmentation runs in your browser when available; the room photo is never
+              uploaded, though the model may be downloaded from its public model host on first use.
             </p>
           </div>
           <span>PRIVATE · ON-DEVICE PREVIEW</span>
@@ -447,7 +607,7 @@ export function VisualizerPage() {
                 selectedCarpetName={selectedCarpet.name}
                 quad={quad}
                 onQuadDragStart={() => pushQuadSnapshot(quad)}
-                onQuadChange={setQuad}
+                onQuadChange={handleQuadChange}
                 onUndoQuad={handleUndoQuad}
                 onRedoQuad={handleRedoQuad}
                 canUndoQuad={canUndoQuad}
@@ -458,6 +618,12 @@ export function VisualizerPage() {
                 onPolygonPointsChange={setPolygonPoints}
                 onPolygonApply={handlePolygonApply}
                 onPolygonClear={handlePolygonClear}
+                onPolygonEditStart={() => pushBoundarySnapshot(polygonPoints)}
+                canUndoBoundary={canUndoBoundary}
+                canRedoBoundary={canRedoBoundary}
+                onUndoBoundary={handleUndoBoundary}
+                onRedoBoundary={handleRedoBoundary}
+                onConfirmFloor={handleConfirmFloor}
                 polygonMask={polygonMask}
                 autoFloorMask={autoFloorMask}
                 useAutoFloorMask={useAutoFloorMask}
@@ -483,6 +649,7 @@ export function VisualizerPage() {
                 uploadError={uploadError}
                 isLoadingRoom={isLoadingRoom}
                 isLoadingCarpet={isLoadingCarpet}
+                isDetectingFloor={isDetectingFloor}
                 detectionMessage={detectionMessage}
                 canvasRef={canvasRef}
               />
@@ -494,6 +661,7 @@ export function VisualizerPage() {
                 onResetAll={handleResetPreview}
                 onAutoDetectFloor={handleAutoDetectFloor}
                 hasRoom={Boolean(room)}
+                isDetectingFloor={isDetectingFloor}
                 hasAutoMask={Boolean(autoFloorMask)}
                 useAutoMask={useAutoFloorMask}
                 onToggleAutoMask={setUseAutoFloorMask}
@@ -527,9 +695,10 @@ export function VisualizerPage() {
                 <div>
                   <strong>How this preview works</strong>
                   <p>
-                    Uses client-side 8-DOF planar homography, strict polygon clipping, color-and-edge
-                    floor region estimation, and luminance transfer to preserve your room&apos;s natural
-                    shadows. Colors may vary slightly from physical samples under different lighting.
+                    Uses on-device ADE20K floor segmentation when available, editable polygon masking,
+                    client-side 8-DOF homography, and luminance transfer. If the model is unavailable
+                    or uncertain, the page labels its assisted estimate and asks you to correct it.
+                    Furniture can be protected with the manual brush. Colors may vary under different lighting.
                   </p>
                 </div>
               </div>

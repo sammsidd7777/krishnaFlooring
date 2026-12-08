@@ -1,3 +1,5 @@
+import type { ImageSegmentationPipelineType } from '@huggingface/transformers';
+
 export interface Point2D {
   x: number;
   y: number;
@@ -35,8 +37,10 @@ export interface RoomImageBuffer {
 export interface FloorDetectionResult {
   mask: Uint8Array;
   suggestedQuad: FloorQuad;
+  boundaryPoints: Point2D[];
   coverageRatio: number;
   confidence: 'good' | 'moderate' | 'low';
+  source: 'semantic' | 'assisted';
 }
 
 const ACCEPTED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
@@ -256,6 +260,52 @@ export function isStrictlyConvexQuad(quad: FloorQuad, minArea = 0.002): boolean 
   return Math.abs(doubleArea) * 0.5 >= minArea;
 }
 
+export function isValidFloorPolygon(points: Point2D[], minimumPoints = 4): boolean {
+  if (points.length < minimumPoints || points.some(
+    ({ x, y }) => !Number.isFinite(x) || !Number.isFinite(y) || x < 0 || x > 1 || y < 0 || y > 1,
+  )) return false;
+
+  let twiceArea = 0;
+  for (let i = 0; i < points.length; i++) {
+    const current = points[i];
+    const next = points[(i + 1) % points.length];
+    if (Math.hypot(next.x - current.x, next.y - current.y) < 0.001) return false;
+    twiceArea += current.x * next.y - next.x * current.y;
+  }
+  if (Math.abs(twiceArea) < 0.004) return false;
+
+  const orientation = (a: Point2D, b: Point2D, c: Point2D) =>
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+  const intersects = (a: Point2D, b: Point2D, c: Point2D, d: Point2D) => {
+    const abC = orientation(a, b, c);
+    const abD = orientation(a, b, d);
+    const cdA = orientation(c, d, a);
+    const cdB = orientation(c, d, b);
+    const onSegment = (start: Point2D, end: Point2D, point: Point2D) =>
+      point.x >= Math.min(start.x, end.x) - 1e-7 &&
+      point.x <= Math.max(start.x, end.x) + 1e-7 &&
+      point.y >= Math.min(start.y, end.y) - 1e-7 &&
+      point.y <= Math.max(start.y, end.y) + 1e-7;
+    if (abC * abD < -1e-8 && cdA * cdB < -1e-8) return true;
+    return (
+      (Math.abs(abC) < 1e-7 && onSegment(a, b, c)) ||
+      (Math.abs(abD) < 1e-7 && onSegment(a, b, d)) ||
+      (Math.abs(cdA) < 1e-7 && onSegment(c, d, a)) ||
+      (Math.abs(cdB) < 1e-7 && onSegment(c, d, b))
+    );
+  };
+
+  for (let i = 0; i < points.length; i++) {
+    const nextI = (i + 1) % points.length;
+    for (let j = i + 1; j < points.length; j++) {
+      const nextJ = (j + 1) % points.length;
+      if (i === j || nextI === j || nextJ === i) continue;
+      if (intersects(points[i], points[nextI], points[j], points[nextJ])) return false;
+    }
+  }
+  return true;
+}
+
 /**
  * Constrains dragging of a single corner so the quadrilateral stays strictly convex
  * and never twists, folds, or flips the perspective vanishing line inside the floor.
@@ -412,8 +462,157 @@ function rgbToLab(r: number, g: number, b: number): [number, number, number] {
   return [116 * fy - 16, 500 * (fx - fy), 200 * (fy - fz)];
 }
 
+let floorSegmenterPromise: Promise<ImageSegmentationPipelineType> | null = null;
+let floorSegmenterDevice: 'webgpu' | 'wasm' | null = null;
+
+async function loadFloorSegmenter(device: 'webgpu' | 'wasm'): Promise<ImageSegmentationPipelineType> {
+  const { pipeline } = await import('@huggingface/transformers');
+  return pipeline('image-segmentation', 'Xenova/segformer-b0-finetuned-ade-512-512', {
+    device,
+    dtype: device === 'webgpu' ? 'fp16' : 'q8',
+  });
+}
+
+/**
+ * Runs ADE20K semantic floor segmentation locally in the browser. The room pixels
+ * are passed directly to the model runtime and are never sent to the model host.
+ */
+export async function segmentFloorRegion(
+  room: RoomImageBuffer,
+): Promise<FloorDetectionResult | null> {
+  const canvas = document.createElement('canvas');
+  canvas.width = room.width;
+  canvas.height = room.height;
+  const context = canvas.getContext('2d', { willReadFrequently: true });
+  if (!context) return null;
+  context.putImageData(room.imageData, 0, 0);
+
+  const useWebGpu = typeof navigator !== 'undefined' && 'gpu' in navigator;
+  const preferredDevice = useWebGpu ? 'webgpu' : 'wasm';
+  if (!floorSegmenterPromise || floorSegmenterDevice !== preferredDevice) {
+    floorSegmenterDevice = preferredDevice;
+    floorSegmenterPromise = loadFloorSegmenter(preferredDevice);
+  }
+
+  let segmenter: ImageSegmentationPipelineType;
+  try {
+    segmenter = await floorSegmenterPromise;
+  } catch (error) {
+    floorSegmenterPromise = null;
+    if (!useWebGpu) throw error;
+    floorSegmenterDevice = 'wasm';
+    floorSegmenterPromise = loadFloorSegmenter('wasm');
+    segmenter = await floorSegmenterPromise;
+  }
+
+  let output;
+  try {
+    output = await segmenter(canvas);
+  } catch (error) {
+    if (!useWebGpu || floorSegmenterDevice !== 'webgpu') throw error;
+    segmenter.dispose();
+    floorSegmenterDevice = 'wasm';
+    floorSegmenterPromise = loadFloorSegmenter('wasm');
+    segmenter = await floorSegmenterPromise;
+    output = await segmenter(canvas);
+  }
+
+  const floorSegments = output.filter((segment) => segment.label?.trim().toLowerCase() === 'floor');
+  if (floorSegments.length === 0) return null;
+
+  const mask = new Uint8Array(room.width * room.height);
+  for (const { mask: segmentMask } of floorSegments) {
+    const source = segmentMask.data;
+    for (let y = 0; y < room.height; y++) {
+      const sourceY = Math.min(segmentMask.height - 1, Math.floor(y * segmentMask.height / room.height));
+      for (let x = 0; x < room.width; x++) {
+        const sourceX = Math.min(segmentMask.width - 1, Math.floor(x * segmentMask.width / room.width));
+        const value = source[(sourceY * segmentMask.width + sourceX) * segmentMask.channels];
+        if (value >= 128) mask[y * room.width + x] = 255;
+      }
+    }
+  }
+
+  const coverageRatio = mask.reduce((sum, value) => sum + (value > 0 ? 1 : 0), 0) / mask.length;
+  if (coverageRatio < 0.015 || coverageRatio > 0.82) return null;
+  const boundary = boundaryFromMask(mask, room.width, room.height);
+  if (boundary.length < 4) return null;
+
+  const suggestedQuad = quadFromBoundary(boundary);
+  const verticalSpan = Math.max(...boundary.map((point) => point.y)) -
+    Math.min(...boundary.map((point) => point.y));
+
+  return {
+    mask,
+    suggestedQuad,
+    boundaryPoints: boundary,
+    coverageRatio,
+    confidence: coverageRatio >= 0.04 && verticalSpan >= 0.12 ? 'good' : 'moderate',
+    source: 'semantic',
+  };
+}
+
+function boundaryFromMask(mask: Uint8Array, width: number, height: number): Point2D[] {
+  const rowBounds: Array<{ y: number; left: number; right: number }> = [];
+  for (let y = 0; y < height; y++) {
+    let left = width;
+    let right = -1;
+    let count = 0;
+    for (let x = 0; x < width; x++) {
+      if (mask[y * width + x] > 0) {
+        left = Math.min(left, x);
+        right = x;
+        count++;
+      }
+    }
+    if (count >= Math.max(2, Math.round(width * 0.004))) rowBounds.push({ y, left, right });
+  }
+  if (rowBounds.length < 2) return [];
+
+  const firstY = rowBounds[0].y;
+  const lastY = rowBounds[rowBounds.length - 1].y;
+  const span = lastY - firstY;
+  const sampleCount = Math.min(8, Math.max(4, Math.round(span / Math.max(1, height * 0.09))));
+  const points: Point2D[] = [];
+  for (let i = 0; i < sampleCount; i++) {
+    const targetY = firstY + (span * i) / (sampleCount - 1);
+    const row = rowBounds.reduce((closest, candidate) =>
+      Math.abs(candidate.y - targetY) < Math.abs(closest.y - targetY) ? candidate : closest,
+    );
+    const point = { x: (row.left + 0.5) / width, y: (row.y + 0.5) / height };
+    if (!points.some((existing) => Math.hypot(existing.x - point.x, existing.y - point.y) < 0.002)) {
+      points.push(point);
+    }
+  }
+  for (let i = sampleCount - 1; i >= 0; i--) {
+    const targetY = firstY + (span * i) / (sampleCount - 1);
+    const row = rowBounds.reduce((closest, candidate) =>
+      Math.abs(candidate.y - targetY) < Math.abs(closest.y - targetY) ? candidate : closest,
+    );
+    const point = { x: (row.right + 0.5) / width, y: (row.y + 0.5) / height };
+    if (!points.some((existing) => Math.hypot(existing.x - point.x, existing.y - point.y) < 0.002)) {
+      points.push(point);
+    }
+  }
+  return points;
+}
+
+function quadFromBoundary(points: Point2D[]): FloorQuad {
+  const top = points.reduce((current, point) => point.y < current.y ? point : current);
+  const bottom = points.reduce((current, point) => point.y > current.y ? point : current);
+  const topRow = points.filter((point) => Math.abs(point.y - top.y) < 0.03);
+  const bottomRow = points.filter((point) => Math.abs(point.y - bottom.y) < 0.03);
+  const leftTop = topRow.reduce((current, point) => point.x < current.x ? point : current, top);
+  const rightTop = topRow.reduce((current, point) => point.x > current.x ? point : current, top);
+  const leftBottom = bottomRow.reduce((current, point) => point.x < current.x ? point : current, bottom);
+  const rightBottom = bottomRow.reduce((current, point) => point.x > current.x ? point : current, bottom);
+  const candidate: FloorQuad = [leftTop, rightTop, rightBottom, leftBottom];
+  return isStrictlyConvexQuad(candidate) ? candidate : defaultFloorQuad();
+}
+
 /**
  * Client-side Color (CIE Lab) + Sobel-Edge region growing for floor estimation.
+ * This is an assisted heuristic only; it is not semantic/AI segmentation.
  */
 export function detectFloorRegion(
   room: RoomImageBuffer,
@@ -693,8 +892,10 @@ export function detectFloorRegion(
   return {
     mask: fullMask,
     suggestedQuad,
+    boundaryPoints: boundaryFromMask(fullMask, room.width, room.height),
     coverageRatio,
     confidence,
+    source: 'assisted',
   };
 }
 
@@ -709,12 +910,13 @@ export function defaultFloorQuad(): FloorQuad {
 
 function fallbackDetection(width: number, height: number): FloorDetectionResult {
   const mask = new Uint8Array(width * height);
-  mask.fill(255);
   return {
     mask,
     suggestedQuad: defaultFloorQuad(),
+    boundaryPoints: defaultFloorQuad(),
     coverageRatio: 0,
     confidence: 'low',
+    source: 'assisted',
   };
 }
 

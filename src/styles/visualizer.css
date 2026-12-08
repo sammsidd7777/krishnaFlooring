@@ -389,6 +389,26 @@
   gap: 8px;
 }
 
+.viz-context-hint__btns {
+  max-width: 100%;
+}
+
+.viz-zoom-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding-left: 8px;
+  border-left: 1px solid var(--hairline);
+  color: var(--muted-ink);
+  font-size: 10px;
+}
+
+.viz-zoom-tools .viz-mini-btn {
+  min-width: 30px;
+  justify-content: center;
+  padding: 0 7px;
+}
+
 .viz-mini-btn {
   display: inline-flex;
   align-items: center;
@@ -483,6 +503,13 @@
   height: 100%;
 }
 
+.viz-canvas-content {
+  position: absolute;
+  inset: 0;
+  transform-origin: center center;
+  will-change: transform;
+}
+
 .viz-overlay {
   position: absolute;
   inset: 0;
@@ -496,7 +523,7 @@
 }
 
 .viz-quad-outline {
-  fill: rgba(247, 245, 239, 0.05);
+  fill: rgba(232, 223, 209, 0.12);
   stroke: rgba(247, 245, 239, 0.92);
   stroke-width: 0.45;
   stroke-dasharray: 1.4 0.9;
@@ -553,6 +580,12 @@
   width: 14px;
   height: 14px;
   border-radius: 2px;
+}
+
+.viz-corner-handle--poly.is-selected span {
+  background: #e8dfd1;
+  transform: scale(1.35);
+  box-shadow: 0 0 0 4px rgba(232, 223, 209, 0.35), 0 2px 10px rgba(0, 0, 0, 0.45);
 }
 
 .viz-brush-cursor {
