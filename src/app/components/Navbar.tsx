@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Link, NavLink, useLocation } from 'react-router';
 import { ArrowUpRight, Eye, Menu, Ruler, X, type LucideIcon } from 'lucide-react';
+import brandLogo from '../../assets/krishna-logo.png';
 import { useHeroSliderContext } from './HeroSliderContext';
 
 const navigation: { label: string; to: string; icon?: LucideIcon }[] = [
@@ -84,7 +85,7 @@ export function Navbar() {
             aria-label="Krishna Enterprises home"
           >
             <img
-              src="/src/assets/krishna-logo.png"
+              src={brandLogo}
               alt="Krishna Enterprises - Carpet & Flooring"
               className="brand-lockup__logo"
             />

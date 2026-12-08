@@ -1,7 +1,7 @@
 
 import { ArrowUpRight, Clock3, MapPin, Phone } from 'lucide-react';
 import { Link } from 'react-router';
-import krishnaLogo from '../../assets/krishna-logo1.png';
+import krishnaLogo from '../../assets/Krishna-logo1.png';
 
 export function Footer() {
   return (

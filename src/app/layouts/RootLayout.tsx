@@ -5,18 +5,21 @@ import { CarpetAssistant } from '../components/CarpetAssistant';
 import { FloatingContact } from '../components/FloatingContact';
 import { FloatingLocation } from '../components/FloatingLocation';
 import { HeroSliderProvider } from '../components/HeroSliderContext';
+import { FirstVisitIntro } from '../components/FirstVisitIntro';
 
 export function RootLayout() {
   return (
     <HeroSliderProvider>
-      <div className="app-shell editorial-site">
-        <Navbar />
-        <Outlet />
-        <Footer />
-        <CarpetAssistant />
-        <FloatingContact />
-        <FloatingLocation />
-      </div>
+      <FirstVisitIntro>
+        <div className="app-shell editorial-site">
+          <Navbar />
+          <Outlet />
+          <Footer />
+          <CarpetAssistant />
+          <FloatingContact />
+          <FloatingLocation />
+        </div>
+      </FirstVisitIntro>
     </HeroSliderProvider>
   );
 }
